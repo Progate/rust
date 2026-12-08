@@ -91,8 +91,51 @@ impl Command {
         // The child calls `mem::forget` to leak the lock, which is crucial because
         // releasing a lock is not async-signal-safe.
         let env_lock = sys::env::env_read_lock();
+
+        // BrowserOS: the wasm process cannot copy its call stack, so `fork` only works in programs built
+        // with asyncify (twice the code, and refused once the process has started a thread). Run the child
+        // half on the vfork-shaped clone instead, the same way musl's posix_spawn does: the kernel runs the
+        // child on the calling thread over the parent's memory until execve or _exit.
+        #[cfg(target_vendor = "browseros")]
+        {
+            let pid = unsafe { self.vfork_exec(&theirs, envp.as_ref(), &output) };
+            drop(env_lock);
+            drop(output);
+            let pid = pid?;
+            let pidfd = if self.get_create_pidfd() { self.recv_pidfd(&input) } else { -1 };
+            let mut p = unsafe { Process::new(pid, pidfd) };
+            let mut bytes = [0; 8];
+            loop {
+                match input.read(&mut bytes) {
+                    Ok(0) => return Ok((p, ours)),
+                    Ok(8) => {
+                        let (errno, footer) = bytes.split_at(4);
+                        assert_eq!(
+                            CLOEXEC_MSG_FOOTER, footer,
+                            "Validation on the CLOEXEC pipe failed: {:?}",
+                            bytes
+                        );
+                        let errno = i32::from_be_bytes(errno.try_into().unwrap());
+                        assert!(p.wait().is_ok(), "wait() should either return Ok or panic");
+                        return Err(Error::from_raw_os_error(errno));
+                    }
+                    Err(ref e) if e.is_interrupted() => {}
+                    Err(e) => {
+                        assert!(p.wait().is_ok(), "wait() should either return Ok or panic");
+                        panic!("the CLOEXEC pipe failed: {e:?}")
+                    }
+                    Ok(..) => {
+                        assert!(p.wait().is_ok(), "wait() should either return Ok or panic");
+                        panic!("short read on the CLOEXEC pipe")
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(target_vendor = "browseros"))]
         let pid = unsafe { self.do_fork()? };
 
+        #[cfg(not(target_vendor = "browseros"))]
         if pid == 0 {
             crate::panic::always_abort();
             mem::forget(env_lock); // avoid non-async-signal-safe unlocking
@@ -121,44 +164,47 @@ impl Command {
             unsafe { libc::_exit(1) }
         }
 
-        drop(env_lock);
-        drop(output);
+        #[cfg(not(target_vendor = "browseros"))]
+        {
+            drop(env_lock);
+            drop(output);
 
-        #[cfg(target_os = "linux")]
-        let pidfd = if self.get_create_pidfd() { self.recv_pidfd(&input) } else { -1 };
+            #[cfg(target_os = "linux")]
+            let pidfd = if self.get_create_pidfd() { self.recv_pidfd(&input) } else { -1 };
 
-        #[cfg(not(target_os = "linux"))]
-        let pidfd = -1;
+            #[cfg(not(target_os = "linux"))]
+            let pidfd = -1;
 
-        // Safety: We obtained the pidfd (on Linux) using SOCK_SEQPACKET, so it's valid.
-        let mut p = unsafe { Process::new(pid, pidfd) };
-        let mut bytes = [0; 8];
+            // Safety: We obtained the pidfd (on Linux) using SOCK_SEQPACKET, so it's valid.
+            let mut p = unsafe { Process::new(pid, pidfd) };
+            let mut bytes = [0; 8];
 
-        // loop to handle EINTR
-        loop {
-            match input.read(&mut bytes) {
-                Ok(0) => return Ok((p, ours)),
-                Ok(8) => {
-                    let (errno, footer) = bytes.split_at(4);
-                    assert_eq!(
-                        CLOEXEC_MSG_FOOTER, footer,
-                        "Validation on the CLOEXEC pipe failed: {:?}",
-                        bytes
-                    );
-                    let errno = i32::from_be_bytes(errno.try_into().unwrap());
-                    assert!(p.wait().is_ok(), "wait() should either return Ok or panic");
-                    return Err(Error::from_raw_os_error(errno));
-                }
-                Err(ref e) if e.is_interrupted() => {}
-                Err(e) => {
-                    assert!(p.wait().is_ok(), "wait() should either return Ok or panic");
-                    panic!("the CLOEXEC pipe failed: {e:?}")
-                }
-                Ok(..) => {
-                    // pipe I/O up to PIPE_BUF bytes should be atomic
-                    // similarly SOCK_SEQPACKET messages should arrive whole
-                    assert!(p.wait().is_ok(), "wait() should either return Ok or panic");
-                    panic!("short read on the CLOEXEC pipe")
+            // loop to handle EINTR
+            loop {
+                match input.read(&mut bytes) {
+                    Ok(0) => return Ok((p, ours)),
+                    Ok(8) => {
+                        let (errno, footer) = bytes.split_at(4);
+                        assert_eq!(
+                            CLOEXEC_MSG_FOOTER, footer,
+                            "Validation on the CLOEXEC pipe failed: {:?}",
+                            bytes
+                        );
+                        let errno = i32::from_be_bytes(errno.try_into().unwrap());
+                        assert!(p.wait().is_ok(), "wait() should either return Ok or panic");
+                        return Err(Error::from_raw_os_error(errno));
+                    }
+                    Err(ref e) if e.is_interrupted() => {}
+                    Err(e) => {
+                        assert!(p.wait().is_ok(), "wait() should either return Ok or panic");
+                        panic!("the CLOEXEC pipe failed: {e:?}")
+                    }
+                    Ok(..) => {
+                        // pipe I/O up to PIPE_BUF bytes should be atomic
+                        // similarly SOCK_SEQPACKET messages should arrive whole
+                        assert!(p.wait().is_ok(), "wait() should either return Ok or panic");
+                        panic!("short read on the CLOEXEC pipe")
+                    }
                 }
             }
         }
@@ -170,6 +216,66 @@ impl Command {
     // what `PROHIBITED` means here (e.g. if calls to these functions are
     // allowed to exist in dead code), but it sounds bad, so we go out of our
     // way to avoid that all-together.
+    /// The child half of `spawn` on BrowserOS, run on a vfork-shaped clone (`CLONE_VM | CLONE_VFORK`).
+    ///
+    /// The child shares the parent's memory, so it works on a bitwise copy of `theirs` (the parent still owns
+    /// and closes the original), and the parent puts `environ` back afterwards (`do_exec` points it at the
+    /// child's environment). Returns the child's pid once it has called execve or exited.
+    #[cfg(target_vendor = "browseros")]
+    unsafe fn vfork_exec(
+        &mut self,
+        theirs: &ChildPipes,
+        envp: Option<&CStringArray>,
+        output: &crate::sys::net::Socket,
+    ) -> io::Result<pid_t> {
+        struct Child<'a> {
+            command: &'a mut Command,
+            stdio: *const ChildPipes,
+            envp: Option<&'a CStringArray>,
+            output: &'a crate::sys::net::Socket,
+        }
+
+        extern "C" fn child_entry(arg: *mut libc::c_void) -> c_int {
+            const CLOEXEC_MSG_FOOTER: [u8; 4] = *b"NOEX";
+            let child = unsafe { &mut *(arg as *mut Child<'_>) };
+            if child.command.get_create_pidfd() {
+                child.command.send_pidfd(child.output);
+            }
+            let stdio = unsafe { crate::ptr::read(child.stdio) };
+            let Err(err) = unsafe { child.command.do_exec(stdio, child.envp) };
+            let errno = (err.raw_os_error().unwrap_or(libc::EINVAL) as u32).to_be_bytes();
+            let bytes = [
+                errno[0],
+                errno[1],
+                errno[2],
+                errno[3],
+                CLOEXEC_MSG_FOOTER[0],
+                CLOEXEC_MSG_FOOTER[1],
+                CLOEXEC_MSG_FOOTER[2],
+                CLOEXEC_MSG_FOOTER[3],
+            ];
+            let _ = child.output.write(&bytes);
+            unsafe { libc::_exit(1) }
+        }
+
+        const STACK_SIZE: usize = 256 * 1024;
+        let mut stack = crate::vec::Vec::<u8>::with_capacity(STACK_SIZE);
+        let top = unsafe { stack.as_mut_ptr().add(STACK_SIZE) };
+        let environ = unsafe { *sys::env::environ() };
+        let mut child = Child { command: self, stdio: theirs, envp, output };
+        let pid = unsafe {
+            libc::clone(
+                child_entry,
+                top.cast(),
+                libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+                (&raw mut child).cast(),
+            )
+        };
+        unsafe { *sys::env::environ() = environ };
+        drop(stack);
+        cvt(pid)
+    }
+
     #[cfg(any(target_os = "tvos", target_os = "watchos"))]
     const ERR_APPLE_TV_WATCH_NO_FORK_EXEC: Error = io::const_error!(
         ErrorKind::Unsupported,
@@ -187,7 +293,8 @@ impl Command {
         target_os = "watchos",
         target_os = "tvos",
         target_os = "nto",
-        target_os = "qnx"
+        target_os = "qnx",
+        target_vendor = "browseros"
     )))]
     unsafe fn do_fork(&mut self) -> Result<pid_t, io::Error> {
         cvt(libc::fork())
